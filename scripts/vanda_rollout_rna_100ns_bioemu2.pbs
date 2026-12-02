@@ -1,0 +1,110 @@
+#!/bin/bash
+#PBS -N bioemu2_100ns
+#PBS -l walltime=60:00:00
+#PBS -l select=1:ncpus=8:mpiprocs=1:ompthreads=4:ngpus=1:mem=120gb
+#PBS -j oe
+#PBS -k oed
+#PBS -o /scratch/csiv212/competitor/outputs/
+
+set -euo pipefail
+
+# VANDA 1x GPU job: BioEmu2 100 ns long-trajectory RNA rollout (1 ns x 100 steps = 101 frames).
+# Full run:  qsub scripts/vanda_rollout_rna_100ns_bioemu2.pbs
+# Smoke run: qsub -v BIOEMU_MODE=smoke scripts/vanda_rollout_rna_100ns_bioemu2.pbs
+
+COMPETITOR_ROOT="${COMPETITOR_ROOT:-/scratch/csiv212/competitor}"
+BIOEMU_PROJECT="${BIOEMU_PROJECT:-${COMPETITOR_ROOT}/bioemu2}"
+BIOEMU_WORK="${BIOEMU_WORK:-/scratch/csiv212/rnaconformers/bioemu2_rna_20261029}"
+
+if [[ -z "${BIOEMU_PYTHON:-}" ]]; then
+  if [[ -x "/nfs/home/svu/csiv212/opt/miniforge3/envs/bioemu2/bin/python" ]]; then
+    BIOEMU_PYTHON="/nfs/home/svu/csiv212/opt/miniforge3/envs/bioemu2/bin/python"
+  elif [[ -x "/home/svu/csiv212/opt/miniforge3/envs/bioemu2/bin/python" ]]; then
+    BIOEMU_PYTHON="/home/svu/csiv212/opt/miniforge3/envs/bioemu2/bin/python"
+  else
+    echo "ERROR: BioEmu2 python interpreter not found. Set BIOEMU_PYTHON explicitly." >&2
+    exit 1
+  fi
+fi
+
+CHECKPOINT_PATH="${CHECKPOINT_PATH:-${BIOEMU_WORK}/model/checkpoint.ckpt}"
+ARCHIVE_ROOT="${ARCHIVE_ROOT:-/scratch/projects/CFP04/CFP04-CF-042/xiran/data/rna_trajectory}"
+OUTPUT_DIR="${OUTPUT_DIR:-${COMPETITOR_ROOT}/outputs/bioemu2/eval/long_traj_100ns_${PBS_JOBID:-local}}"
+
+N_TRAJECTORIES="${N_TRAJECTORIES:-3}"
+LAG_TIME_NS="${LAG_TIME_NS:-1.0}"
+NUM_TRAJ_STEPS="${NUM_TRAJ_STEPS:-100}"
+DIFFUSION_STEPS="${DIFFUSION_STEPS:-50}"
+SEED="${SEED:-2026}"
+BIOEMU_MODE="${BIOEMU_MODE:-full}"
+MANIFEST_PATH="${MANIFEST_PATH:-}"
+RNA_IDS="${RNA_IDS:-}"
+OVERWRITE="${OVERWRITE:-0}"
+
+RUNTIME_DIR="${OUTPUT_DIR}/runtime"
+mkdir -p \
+  "${OUTPUT_DIR}" \
+  "${RUNTIME_DIR}/numba" \
+  "${RUNTIME_DIR}/triton" \
+  "${RUNTIME_DIR}/xdg" \
+  "${RUNTIME_DIR}/templates" \
+  "${RUNTIME_DIR}/msa"
+
+export PYTHONPATH="${BIOEMU_PROJECT}/src${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONDONTWRITEBYTECODE=1
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+
+export NUMBA_CACHE_DIR="${NUMBA_CACHE_DIR:-${RUNTIME_DIR}/numba}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-${RUNTIME_DIR}/triton}"
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${RUNTIME_DIR}/xdg}"
+export BIOEMU2_CCD_CACHE="${BIOEMU2_CCD_CACHE:-${BIOEMU_WORK}/ccd}"
+export BIOEMU2_TEMPLATE_CACHE="${BIOEMU2_TEMPLATE_CACHE:-${RUNTIME_DIR}/templates}"
+export BIOEMU2_MSA_CACHE="${BIOEMU2_MSA_CACHE:-${RUNTIME_DIR}/msa}"
+
+EXTRA_ARGS=()
+if [[ "${BIOEMU_MODE}" == "smoke" ]]; then
+  EXTRA_ARGS+=(--smoke)
+elif [[ "${BIOEMU_MODE}" != "full" ]]; then
+  echo "ERROR: Unknown BIOEMU_MODE='${BIOEMU_MODE}' (expected 'full' or 'smoke')." >&2
+  exit 2
+fi
+
+if [[ -n "${MANIFEST_PATH}" ]]; then
+  EXTRA_ARGS+=(--manifest "${MANIFEST_PATH}")
+fi
+
+if [[ -n "${RNA_IDS}" ]]; then
+  EXTRA_ARGS+=(--rna-ids "${RNA_IDS}")
+fi
+
+if [[ "${OVERWRITE}" == "1" ]]; then
+  EXTRA_ARGS+=(--overwrite)
+fi
+
+echo "job=${PBS_JOBID:-local} host=$(hostname) mode=${BIOEMU_MODE} start=$(date -Is)"
+echo "bioemu_project=${BIOEMU_PROJECT}"
+echo "bioemu_python=${BIOEMU_PYTHON}"
+echo "checkpoint=${CHECKPOINT_PATH}"
+echo "archive_root=${ARCHIVE_ROOT}"
+echo "output_dir=${OUTPUT_DIR}"
+echo "ccd_cache=${BIOEMU2_CCD_CACHE}"
+if git -C "${BIOEMU_PROJECT}" rev-parse HEAD >/dev/null 2>&1; then
+  echo "project_git=$(git -C "${BIOEMU_PROJECT}" rev-parse HEAD)"
+fi
+
+"${BIOEMU_PYTHON}" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable'; print('torch:', torch.__version__, 'gpu:', torch.cuda.get_device_name(0))"
+
+"${BIOEMU_PYTHON}" -u "${BIOEMU_PROJECT}/examples/rollout_rna_100ns_bioemu2.py" \
+  --archive-root "${ARCHIVE_ROOT}" \
+  --checkpoint "${CHECKPOINT_PATH}" \
+  --output "${OUTPUT_DIR}" \
+  --n-trajectories "${N_TRAJECTORIES}" \
+  --lag-time-ns "${LAG_TIME_NS}" \
+  --num-steps-traj "${NUM_TRAJ_STEPS}" \
+  --steps "${DIFFUSION_STEPS}" \
+  --seed "${SEED}" \
+  "${EXTRA_ARGS[@]}"
+
+echo "job=${PBS_JOBID:-local} end=$(date -Is)"
